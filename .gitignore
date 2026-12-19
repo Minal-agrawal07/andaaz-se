@@ -1,0 +1,40 @@
+# Environment & secrets (NEVER commit real config or credentials)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python virtual environments, builds & caches
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Logs, generated exports & local media/scratch files
+logs/
+*.log
+tmp/
+temp/
+screenshots/
+ruuun.md
+*.pdf
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.aac
+*.ogg
+*.webm
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
