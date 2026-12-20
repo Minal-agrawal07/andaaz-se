@@ -14,6 +14,10 @@ from src.config import (
 ENV_KEYS = (
     "AWS_PROFILE",
     "AWS_REGION",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_EXECUTION_ENV",
     "S3_BUCKET_NAME",
     "BEDROCK_MODEL_ID",
     "LOG_LEVEL",
@@ -161,3 +165,49 @@ def test_load_config_gemini_settings_and_secret_repr_protection(tmp_path) -> Non
     loaded = load_config(env_file=secret_env, require_gemini_key=True)
     assert loaded.gemini_api_key == "super-secret-do-not-print"
     assert "super-secret-do-not-print" not in repr(loaded)
+
+
+def test_ecs_task_role_credential_chain_without_profile(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In ECS Fargate, create_boto3_session omits profile_name to use the IAM Task Role."""
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/mock-task-role")
+
+    cfg = load_config(env_file=empty_env)
+    assert cfg.aws_profile == ""
+    assert cfg.aws_region == "ap-south-1"
+
+    captured: dict[str, object] = {}
+
+    def fake_session(**kwargs):
+        captured.update(kwargs)
+        return "ecs-session"
+
+    monkeypatch.setattr("src.config.boto3.Session", fake_session)
+    assert create_boto3_session(cfg) == "ecs-session"
+    assert captured == {"region_name": "ap-south-1"}
+
+
+def test_iam_role_profile_alias_uses_default_credential_chain(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Setting AWS_PROFILE=iam-role opts cleanly into the standard Boto3 credential chain."""
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("AWS_PROFILE=iam-role\n", encoding="utf-8")
+
+    cfg = load_config(env_file=empty_env)
+    assert cfg.aws_profile == ""
+
+    captured: dict[str, object] = {}
+
+    def fake_session(**kwargs):
+        captured.update(kwargs)
+        return "role-session"
+
+    monkeypatch.setattr("src.config.boto3.Session", fake_session)
+    assert create_boto3_session(cfg) == "role-session"
+    assert captured == {"region_name": "ap-south-1"}

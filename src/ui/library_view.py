@@ -14,6 +14,7 @@ from src.logger import get_logger
 from src.models import RecipeIngredient, RecipeValidationError
 from src.services.library_service import (
     DEFAULT_PRESIGNED_TTL_SECONDS,
+    RecipeDeleteResult,
     RecipeLibraryEntry,
     RecipeLibraryResult,
     RecipeLibraryService,
@@ -362,6 +363,161 @@ def render_recipe_detail_view(
 
     _render_recipe_photos_section(config, entry, assets)
     _render_memory_preservation_section(config, entry, assets)
+    _render_delete_recipe_section(config, entry, assets)
+
+
+def _describe_deleted_item(s3_key: str) -> str:
+    """Map an internal object key to a friendly, jargon-free label for the UI."""
+    normalized = str(s3_key or "").strip()
+    filename = normalized.rsplit("/", 1)[-1] if "/" in normalized else normalized
+    if normalized.startswith("photos/"):
+        return f"Recipe photo ({filename})"
+    if normalized.startswith("audio/"):
+        return f"Original voice recording ({filename})"
+    if normalized.endswith("/corrected_transcript.json"):
+        return "Edited recipe notes"
+    if normalized.endswith("/transcript.json"):
+        return "Original spoken notes"
+    if normalized.startswith("recipes/"):
+        return "Saved recipe details"
+    return "Recipe file"
+
+
+def _clear_recipe_caches_after_delete(recipe_s3_key: str, *, clear_selection: bool) -> None:
+    """Invalidate cached library and detail session entries after deletion."""
+    st.session_state.pop("m4_library_result", None)
+    detail_assets = st.session_state.get("m4_detail_assets")
+    if isinstance(detail_assets, dict):
+        detail_assets.pop(recipe_s3_key, None)
+    pdf_cache = st.session_state.get("m6_pdf_exports")
+    if isinstance(pdf_cache, dict):
+        pdf_cache.pop(recipe_s3_key, None)
+    if clear_selection:
+        st.session_state.pop("m4_selected_recipe_key", None)
+        exit_cook_mode()
+
+
+def _render_delete_recipe_section(
+    config: AppConfig,
+    entry: RecipeLibraryEntry,
+    assets: RecipeMemoryAssets,
+) -> None:
+    """Render a subtle two-step confirmation flow to delete a single recipe."""
+    recipe = entry.recipe
+    confirm_key = f"m4_confirm_del_recipe_{recipe.recipe_id}"
+    partial_error_key = f"m4_del_recipe_error_{recipe.recipe_id}"
+
+    st.divider()
+    action_col, _ = st.columns([1, 3])
+    with action_col:
+        if st.button(
+            "Delete Recipe",
+            key=f"m4_del_recipe_{recipe.recipe_id}",
+            type="secondary",
+            use_container_width=True,
+        ):
+            st.session_state[confirm_key] = True
+            st.session_state.pop(partial_error_key, None)
+
+    partial_result: RecipeDeleteResult | None = st.session_state.get(partial_error_key)
+    if partial_result is not None and not partial_result.succeeded:
+        removed_labels = [_describe_deleted_item(k) for k in partial_result.deleted_keys]
+        remaining_labels = [_describe_deleted_item(k) for k in partial_result.remaining_keys]
+        lines = [
+            f"We couldn't finish deleting **{recipe.recipe_title}**, so your recipe is still listed here."
+        ]
+        if removed_labels:
+            lines.append("Removed: " + ", ".join(removed_labels) + ".")
+        if remaining_labels:
+            lines.append("Still remaining: " + ", ".join(remaining_labels) + ".")
+        lines.append("Please try deleting again in a moment.")
+        st.error("\n\n".join(lines))
+
+    if not st.session_state.get(confirm_key):
+        return
+
+    with st.container(border=True):
+        st.warning(f"Permanently delete **{recipe.recipe_title}**?")
+        st.caption(
+            "This will permanently remove this recipe, its original voice recording, "
+            "spoken notes, and any attached photos. Other recipes will not be affected, "
+            "and this action cannot be undone."
+        )
+        yes_col, cancel_col, _ = st.columns([1.4, 1, 2])
+        with yes_col:
+            confirm_clicked = st.button(
+                "Yes, Delete Permanently",
+                key=f"m4_yes_del_recipe_{recipe.recipe_id}",
+                type="primary",
+                use_container_width=True,
+            )
+        with cancel_col:
+            cancel_clicked = st.button(
+                "Cancel",
+                key=f"m4_cancel_del_recipe_{recipe.recipe_id}",
+                use_container_width=True,
+            )
+
+    if cancel_clicked:
+        st.session_state.pop(confirm_key, None)
+        st.session_state.pop(partial_error_key, None)
+        st.rerun()
+
+    if not confirm_clicked:
+        return
+
+    try:
+        with st.spinner(f"Deleting {recipe.recipe_title}..."):
+            service = RecipeLibraryService.from_config(config)
+            result = service.delete_recipe(entry, assets=assets)
+    except ValueError as exc:
+        get_logger(__name__).warning(
+            "Blocked unsafe delete request for recipe '%s': %s",
+            recipe.recipe_id,
+            exc,
+        )
+        st.error("We couldn't verify this recipe safely, so nothing was deleted.")
+        return
+    except S3StorageError as exc:
+        get_logger(__name__).warning(
+            "S3 error deleting recipe '%s' (%s, code=%s): %s",
+            recipe.recipe_id,
+            type(exc).__name__,
+            exc.code,
+            exc,
+        )
+        st.error(format_user_friendly_s3_error(exc, "We couldn't delete this recipe right now. Please try again."))
+        return
+    except Exception as exc:  # noqa: BLE001
+        get_logger(__name__).warning("Unexpected error deleting recipe '%s': %s", recipe.recipe_id, exc)
+        st.error("We couldn't delete this recipe right now. Please try again.")
+        return
+
+    if result.succeeded:
+        st.session_state.pop(confirm_key, None)
+        st.session_state.pop(partial_error_key, None)
+        _clear_recipe_caches_after_delete(entry.s3_key, clear_selection=True)
+        st.session_state["m4_library_notice"] = (
+            f"Deleted '{recipe.recipe_title}' from My Family Recipes."
+        )
+        st.rerun()
+
+    # Partial failure: keep detail open if recipe metadata still remains, otherwise return cleanly.
+    recipe_still_exists = entry.s3_key in result.remaining_keys
+    _clear_recipe_caches_after_delete(entry.s3_key, clear_selection=not recipe_still_exists)
+    if recipe_still_exists:
+        st.session_state[partial_error_key] = result
+        st.session_state.pop(confirm_key, None)
+    else:
+        st.session_state.pop(confirm_key, None)
+        st.session_state.pop(partial_error_key, None)
+        removed_labels = [_describe_deleted_item(k) for k in result.deleted_keys]
+        remaining_labels = [_describe_deleted_item(k) for k in result.remaining_keys]
+        st.session_state["m4_library_partial_notice"] = (
+            f"Removed '{recipe.recipe_title}' from the recipe list, though some files could not be deleted "
+            f"(removed: {', '.join(removed_labels) or 'none'}; still remaining: {', '.join(remaining_labels)})."
+        )
+    st.rerun()
 
 
 def _render_recipe_cards(filtered_entries: list[RecipeLibraryEntry]) -> None:
@@ -400,6 +556,14 @@ def render_library_view(config: AppConfig) -> None:
         st.caption("Browse your family's recipes, stories, photos, and original voice recordings.")
     with refresh_col:
         refresh_clicked = st.button("Refresh", use_container_width=True, key="m4_refresh_library")
+
+    if not st.session_state.get("m4_selected_recipe_key"):
+        library_notice = st.session_state.pop("m4_library_notice", None)
+        if library_notice:
+            st.success(library_notice)
+        partial_notice = st.session_state.pop("m4_library_partial_notice", None)
+        if partial_notice:
+            st.warning(partial_notice)
 
     if not config.s3_bucket_name:
         st.warning("Recipe storage is not set up yet. Please finish configuring your storage settings to browse saved recipes.")

@@ -46,6 +46,20 @@ class AppConfig:
     gemini_transcribe_model: str = "gemini-transcribe-1"
 
 
+_CLOUD_ROLE_ENV_VARS = (
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_EXECUTION_ENV",
+)
+_ROLE_PROFILE_ALIASES = frozenset({"iam-role", "task-role", "ecs"})
+
+
+def uses_cloud_credential_chain() -> bool:
+    """Return True when running inside ECS Fargate or another AWS IAM role environment."""
+    return any(bool(os.getenv(var, "").strip()) for var in _CLOUD_ROLE_ENV_VARS)
+
+
 def _parse_positive_int(raw_value: str, field_name: str) -> int:
     """Parse a strictly positive integer environment setting."""
     try:
@@ -72,9 +86,18 @@ def load_config(
         if default_env.is_file():
             load_dotenv(dotenv_path=default_env, override=False)
 
-    aws_profile = os.getenv("AWS_PROFILE", "andaaz-se").strip()
-    if not aws_profile:
-        raise ValueError("AWS_PROFILE cannot be empty. Set it to your named AWS profile (e.g., andaaz-se).")
+    in_cloud_role_env = uses_cloud_credential_chain()
+    raw_aws_profile = os.getenv("AWS_PROFILE")
+    if raw_aws_profile is None:
+        aws_profile = "" if in_cloud_role_env else "andaaz-se"
+    else:
+        aws_profile = raw_aws_profile.strip()
+        if aws_profile.lower() in _ROLE_PROFILE_ALIASES:
+            aws_profile = ""
+        elif not aws_profile and not in_cloud_role_env:
+            raise ValueError(
+                "AWS_PROFILE cannot be empty. Set it to your named AWS profile (e.g., andaaz-se)."
+            )
 
     aws_region = os.getenv("AWS_REGION", "ap-south-1").strip()
     if not aws_region:
@@ -146,7 +169,9 @@ def load_config(
 
 
 def create_boto3_session(config: AppConfig) -> boto3.Session:
-    """Create a Boto3 Session authenticated via the configured AWS profile."""
+    """Create a Boto3 Session using ECS/IAM Task Role credential chain or local AWS CLI profile."""
+    if uses_cloud_credential_chain() or not config.aws_profile:
+        return boto3.Session(region_name=config.aws_region)
     return boto3.Session(
         profile_name=config.aws_profile,
         region_name=config.aws_region,

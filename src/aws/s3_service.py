@@ -15,7 +15,12 @@ import streamlit as st
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from src.config import SUPPORTED_AUDIO_EXTENSIONS, AppConfig, create_boto3_session
+from src.config import (
+    SUPPORTED_AUDIO_EXTENSIONS,
+    AppConfig,
+    create_boto3_session,
+    uses_cloud_credential_chain,
+)
 from src.logger import get_logger
 
 SUPPORTED_IMAGE_EXTENSIONS: tuple[str, ...] = (".jpg", ".jpeg", ".png", ".webp")
@@ -107,6 +112,7 @@ class S3NetworkError(S3StorageError):
 def _get_cached_boto3_s3_client(
     aws_profile: str,
     aws_region: str,
+    use_cloud_chain: bool,
     _session_factory_id: int,
 ) -> Any:
     """Create and cache a regional SigV4 boto3 S3 client with bounded TTL for credential freshness."""
@@ -444,6 +450,7 @@ class S3StorageService:
         s3_client = _get_cached_boto3_s3_client(
             config.aws_profile,
             config.aws_region,
+            uses_cloud_credential_chain(),
             id(create_boto3_session),
         )
         return cls(

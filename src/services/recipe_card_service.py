@@ -63,11 +63,23 @@ def _ensure_pdf_fonts() -> tuple[str, str, str]:
 
     _FONTS_REGISTERED = True
     candidates = [
-        (r"C:\Windows\Fonts\Nirmala.ttc", 0, 1),
-        (r"C:\Windows\Fonts\arial.ttf", None, None),
-        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", None, None),
+        (r"C:\Windows\Fonts\Nirmala.ttc", 0, 1, None),
+        (r"C:\Windows\Fonts\arial.ttf", None, None, None),
+        (
+            "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+            None,
+            None,
+            None,
+        ),
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            None,
+            None,
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+        ),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", None, None, None),
     ]
-    for path_str, reg_idx, bold_idx in candidates:
+    for path_str, reg_idx, bold_idx, bold_path in candidates:
         if not os.path.isfile(path_str):
             continue
         try:
@@ -78,7 +90,10 @@ def _ensure_pdf_fonts() -> tuple[str, str, str]:
                 pdfmetrics.registerFont(TTFont(bold_name, path_str, subfontIndex=bold_idx or reg_idx))
             else:
                 pdfmetrics.registerFont(TTFont(reg_name, path_str))
-                bold_name = reg_name
+                if bold_path and os.path.isfile(bold_path):
+                    pdfmetrics.registerFont(TTFont(bold_name, bold_path))
+                else:
+                    bold_name = reg_name
             _FONT_REGULAR = reg_name
             _FONT_BOLD = bold_name
             _FONT_ITALIC = reg_name

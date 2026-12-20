@@ -1,0 +1,45 @@
+# Version control & local secrets (NEVER bake into image)
+.git/
+.gitignore
+.env
+.env.*
+.env.example
+.streamlit/secrets.toml
+
+# Local virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Tests, docs, logs & scratch files
+tests/
+logs/
+*.log
+tmp/
+temp/
+screenshots/
+ruuun.md
+HANDOFF.md
+implementation_plan.md
+README.md
+
+# Local media & exported PDFs
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.aac
+*.ogg
+*.webm
+*.pdf
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

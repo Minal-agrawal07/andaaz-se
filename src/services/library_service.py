@@ -7,10 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from src.aws.s3_service import (
+    S3StorageError,
     S3StorageService,
     build_corrected_transcript_s3_key,
     build_recipe_s3_key,
     build_transcript_s3_key,
+    format_user_friendly_s3_error,
     infer_content_type,
 )
 from src.config import AppConfig
@@ -89,6 +91,32 @@ class RecipeMemoryAssets:
     corrected_transcript_payload: dict[str, Any] | None
     corrected_transcript_error: str | None
     photos: tuple[RecipePhotoAsset, ...] = ()
+
+
+@dataclass(frozen=True)
+class RecipeDeleteFailedItem:
+    """Details for a single S3 object that failed to delete during recipe removal."""
+
+    s3_key: str
+    reason: str
+    user_message: str
+
+
+@dataclass(frozen=True)
+class RecipeDeleteResult:
+    """Structured outcome of deleting one recipe and its associated S3 assets."""
+
+    recipe_id: str
+    recipe_title: str
+    deleted_keys: tuple[str, ...]
+    skipped_missing_keys: tuple[str, ...]
+    remaining_keys: tuple[str, ...]
+    failed_items: tuple[RecipeDeleteFailedItem, ...]
+
+    @property
+    def succeeded(self) -> bool:
+        """Return True only when no deletion errors occurred and nothing remains."""
+        return len(self.failed_items) == 0 and len(self.remaining_keys) == 0
 
 
 def _opt_str(value: Any) -> str | None:
@@ -402,6 +430,191 @@ class RecipeLibraryService:
             recipe=entry.recipe,
             s3_key=entry.s3_key,
             provenance=updated_provenance,
+        )
+
+    @staticmethod
+    def _validate_recipe_id_for_delete(recipe_id: str) -> str:
+        clean_id = (recipe_id or "").strip()
+        if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+            raise ValueError("Refused to delete recipe: invalid recipe identifier.")
+        return clean_id
+
+    @staticmethod
+    def _assert_owned_key(s3_key: str, *, recipe_id: str, kind: str) -> str:
+        clean_key = (s3_key or "").strip()
+        if not clean_key or clean_key.startswith("/") or ".." in clean_key.split("/"):
+            raise ValueError(f"Refused to delete {kind}: unsafe object key '{s3_key}'.")
+
+        if kind == "recipe":
+            allowed = {build_recipe_s3_key(recipe_id), f"recipes/{recipe_id}.json"}
+            if clean_key not in allowed:
+                raise ValueError(
+                    f"Refused to delete recipe: key '{clean_key}' does not belong to recipe '{recipe_id}'."
+                )
+            return clean_key
+
+        prefix_by_kind = {
+            "audio": f"audio/{recipe_id}/",
+            "transcript": f"transcripts/{recipe_id}/",
+            "photo": f"photos/{recipe_id}/",
+        }
+        expected_prefix = prefix_by_kind[kind]
+        if not clean_key.startswith(expected_prefix) or len(clean_key) <= len(expected_prefix):
+            raise ValueError(
+                f"Refused to delete {kind}: key '{clean_key}' does not belong to recipe '{recipe_id}'."
+            )
+        return clean_key
+
+    def collect_recipe_deletion_keys(
+        self,
+        entry: RecipeLibraryEntry,
+        *,
+        assets: RecipeMemoryAssets | None = None,
+    ) -> list[str]:
+        """Discover and verify all S3 keys owned exclusively by `entry` in safe deletion order."""
+        recipe_id = self._validate_recipe_id_for_delete(entry.recipe.recipe_id)
+        inferred_id = infer_recipe_id_from_key(entry.s3_key)
+        if inferred_id is not None and inferred_id != recipe_id:
+            raise ValueError(
+                f"Refused to delete recipe: S3 key '{entry.s3_key}' belongs to '{inferred_id}', not '{recipe_id}'."
+            )
+
+        recipe_json_key = self._assert_owned_key(entry.s3_key, recipe_id=recipe_id, kind="recipe")
+
+        photo_candidates: list[str] = list(entry.provenance.photo_s3_keys)
+        if assets is not None:
+            photo_candidates.extend(photo.s3_key for photo in assets.photos if photo.s3_key)
+        photo_keys = list(
+            dict.fromkeys(
+                self._assert_owned_key(key, recipe_id=recipe_id, kind="photo")
+                for key in photo_candidates
+                if str(key).strip()
+            )
+        )
+
+        transcript_candidates: list[str] = [
+            build_transcript_s3_key(recipe_id),
+            build_corrected_transcript_s3_key(recipe_id),
+        ]
+        if entry.provenance.raw_transcript_s3_key:
+            transcript_candidates.append(entry.provenance.raw_transcript_s3_key)
+        if entry.provenance.corrected_transcript_s3_key:
+            transcript_candidates.append(entry.provenance.corrected_transcript_s3_key)
+        if assets is not None:
+            if assets.raw_transcript_s3_key:
+                transcript_candidates.append(assets.raw_transcript_s3_key)
+            if assets.corrected_transcript_s3_key:
+                transcript_candidates.append(assets.corrected_transcript_s3_key)
+        transcript_keys = list(
+            dict.fromkeys(
+                self._assert_owned_key(key, recipe_id=recipe_id, kind="transcript")
+                for key in transcript_candidates
+                if str(key).strip()
+            )
+        )
+
+        audio_candidates: list[str] = []
+        if entry.provenance.audio_s3_key:
+            audio_candidates.append(entry.provenance.audio_s3_key)
+        if assets is not None and assets.audio_s3_key:
+            audio_candidates.append(assets.audio_s3_key)
+        if not audio_candidates:
+            resolved_audio = self._resolve_audio_key(entry)
+            if resolved_audio:
+                audio_candidates.append(resolved_audio)
+        audio_keys = list(
+            dict.fromkeys(
+                self._assert_owned_key(key, recipe_id=recipe_id, kind="audio")
+                for key in audio_candidates
+                if str(key).strip()
+            )
+        )
+
+        # Delete supporting memories first and recipe JSON last so partial failures keep the recipe discoverable.
+        return [*photo_keys, *transcript_keys, *audio_keys, recipe_json_key]
+
+    def delete_recipe(
+        self,
+        entry: RecipeLibraryEntry,
+        *,
+        assets: RecipeMemoryAssets | None = None,
+    ) -> RecipeDeleteResult:
+        """Delete a recipe JSON and all verified associated S3 assets safely with partial-failure reporting."""
+        recipe_id = self._validate_recipe_id_for_delete(entry.recipe.recipe_id)
+        ordered_keys = self.collect_recipe_deletion_keys(entry, assets=assets)
+        supporting_keys = ordered_keys[:-1]
+        recipe_json_key = ordered_keys[-1]
+
+        deleted_keys: list[str] = []
+        skipped_missing_keys: list[str] = []
+        remaining_keys: list[str] = []
+        failed_items: list[RecipeDeleteFailedItem] = []
+
+        for key in supporting_keys:
+            try:
+                if not self._s3.object_exists(key):
+                    skipped_missing_keys.append(key)
+                    continue
+                self._s3.delete_object(key)
+                deleted_keys.append(key)
+            except (S3StorageError, RuntimeError) as exc:
+                self._logger.warning("Failed deleting recipe asset '%s' for '%s': %s", key, recipe_id, exc)
+                remaining_keys.append(key)
+                failed_items.append(
+                    RecipeDeleteFailedItem(
+                        s3_key=key,
+                        reason=str(exc),
+                        user_message=format_user_friendly_s3_error(
+                            exc,
+                            "We couldn't delete one of this recipe's saved files right now.",
+                        ),
+                    )
+                )
+
+        if failed_items:
+            # Keep recipe.json intact if any supporting file failed to delete so nothing becomes orphaned.
+            try:
+                if self._s3.object_exists(recipe_json_key):
+                    remaining_keys.append(recipe_json_key)
+                else:
+                    skipped_missing_keys.append(recipe_json_key)
+            except (S3StorageError, RuntimeError):
+                remaining_keys.append(recipe_json_key)
+        else:
+            try:
+                if not self._s3.object_exists(recipe_json_key):
+                    skipped_missing_keys.append(recipe_json_key)
+                else:
+                    self._s3.delete_object(recipe_json_key)
+                    deleted_keys.append(recipe_json_key)
+            except (S3StorageError, RuntimeError) as exc:
+                self._logger.warning("Failed deleting recipe JSON '%s': %s", recipe_json_key, exc)
+                remaining_keys.append(recipe_json_key)
+                failed_items.append(
+                    RecipeDeleteFailedItem(
+                        s3_key=recipe_json_key,
+                        reason=str(exc),
+                        user_message=format_user_friendly_s3_error(
+                            exc,
+                            "We couldn't delete this recipe right now.",
+                        ),
+                    )
+                )
+
+        self._logger.info(
+            "Recipe delete outcome for '%s': deleted=%d missing=%d remaining=%d",
+            recipe_id,
+            len(deleted_keys),
+            len(skipped_missing_keys),
+            len(remaining_keys),
+        )
+        return RecipeDeleteResult(
+            recipe_id=recipe_id,
+            recipe_title=entry.recipe.recipe_title,
+            deleted_keys=tuple(deleted_keys),
+            skipped_missing_keys=tuple(skipped_missing_keys),
+            remaining_keys=tuple(remaining_keys),
+            failed_items=tuple(failed_items),
         )
 
     def _load_single_photo_asset(

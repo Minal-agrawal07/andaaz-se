@@ -43,6 +43,7 @@ Traditional family recipes rarely exist as neat tablespoon-and-gram checklists. 
 - **Optional Recipe Photos:** Multi-image upload (JPEG, PNG, WebP), SHA-256 deduplication, optional categories without assuming image content, private presigned rendering, and two-step confirmed removal.
 - **Printable PDF Recipe Card Export:** In-memory A4 PDF generation via ReportLab with embedded private recipe photos (when available), Hindi/Hinglish text support, non-splitting rows, and the footer *"Some recipes are measured. Some are remembered."*
 - **First-Time Cook Mode:** Distraction-free single-step cooking screen with progress tracking, `Previous`/`Next` controls, highlighted traditional expressions, full-narration original voice playback, and separate Family Secrets display.
+- **Safe Single-Recipe Deletion:** Two-step confirmed **Delete Recipe** flow in Recipe Detail that validates strict per-recipe key ownership before removing only that recipe's JSON, audio, transcripts, and photos from S3 (keeping `recipe.json` intact and reporting removed vs. remaining items if a partial failure occurs).
 - **Strands Agents Orchestration:** Coordinates intent validation, recipe extraction, traditional quantity verification, and family-secret validation under strict Python guardrails and bounded loop limits.
 
 ---
@@ -53,12 +54,12 @@ Traditional family recipes rarely exist as neat tablespoon-and-gram checklists. 
 |---|---|
 | **Amazon S3** | Private storage (`ap-south-1`, Block Public Access enabled) for audio, raw/corrected transcripts, optional photos, and recipe JSON, accessed via bounded-TTL clients and 15-minute SigV4 presigned GET URLs. |
 | **AWS IAM & AWS CLI v2** | Named-profile authentication (`aws login --profile andaaz-se` via `boto3[crt]`), keeping permanent keys and secrets out of `.env` and source code. |
-| **AWS Strands Agents** | AWS open-source agent framework (`strands-agents`) orchestrating recipe intent checks, extraction, traditional measurement verification, and family-secret validation synchronously with bounded call limits. |
+| **AWS Strands Agents** | AWS open-source agent framework (`strands-agents`) orchestrating recipe intent checks, extraction, traditional measurement verification, and family-secret validation synchronously via `GeminiProviderStrandsModel` and Python hook guardrails. |
 | **Google Gemini (`GEMINI_API_KEY`)** | Google AI Studio REST integration for primary speech transcription (`gemini-transcribe-1`), recipe intent classification, and structured recipe JSON extraction (`gemini-3.5-flash-lite`). |
 | **Faster-Whisper** | Local CPU (`int8`) speech-to-text fallback using `faster-whisper` when Gemini transcription is unavailable or rate-limited. |
-| **Streamlit & ReportLab** | Web UI (`streamlit`), winter editorial theme, browser audio capture (`st.audio_input`), and in-memory A4 PDF export (`reportlab`, `Pillow`). |
+| **Streamlit, ReportLab & Docker** | Web UI (`streamlit`), winter editorial theme, browser audio capture (`st.audio_input`), in-memory A4 PDF export (`reportlab`, `Pillow`), and local container packaging (`Dockerfile`, `.dockerignore`) with ECS IAM Task Role auth readiness (`uses_cloud_credential_chain()`). |
 
-> **Note on AWS Services Not Currently Integrated:** **Amazon Bedrock**, **Amazon Transcribe**, **Amazon DynamoDB**, **AWS Lambda**, and **Amazon CloudWatch** are **not** integrated in this codebase. Earlier planning notes explored Bedrock and Transcribe, which were blocked on the project's Free account plan (`NOT_AUTHORIZED` / `SubscriptionRequiredException`), and DynamoDB remains deferred.
+> **Note on AWS Services Not Currently Integrated:** **Amazon Bedrock**, **Amazon Transcribe**, **Amazon DynamoDB**, **AWS Lambda**, and **Amazon CloudWatch** are **not** integrated in this codebase, and **AWS IAM Identity Center** is **not** enabled (local authentication uses IAM user `aws login --profile andaaz-se`). Earlier planning notes explored Bedrock and Transcribe, which were blocked on the project's Free account plan (`NOT_AUTHORIZED` / `SubscriptionRequiredException`), and DynamoDB remains deferred. `Dockerfile` / `.dockerignore` are prepared locally for container deployment, though live ECS/ECR infrastructure is not deployed yet.
 
 ---
 
@@ -100,17 +101,19 @@ s3://<your-private-s3-bucket>/
 
 ```text
 andaaz-se/
+├── .dockerignore                         # Docker build exclusions (.env, caches, tests, docs)
 ├── .env.example                          # Placeholder environment config (safe for Git)
 ├── .gitignore                            # Excludes .env, caches, logs, media & PDFs
 ├── .streamlit/
 │   └── config.toml                       # Light editorial Streamlit theme settings
 ├── app.py                                # Streamlit application entry point
+├── Dockerfile                            # Python 3.11 container image with Hindi PDF fonts
 ├── implementation_plan.md                # Initial 4-day architecture plan
 ├── HANDOFF.md                            # Engineering milestone log
 ├── README.md                             # Project documentation
-├── requirements.txt                      # Python 3.10.11-compatible dependencies
+├── requirements.txt                      # Python 3.10.11 / 3.11-compatible dependencies
 ├── src/
-│   ├── config.py                         # Environment loader & Boto3 profile session helper
+│   ├── config.py                         # Environment loader & Boto3 profile / IAM role session helper
 │   ├── logger.py                         # Rerun-safe centralized logging
 │   ├── models.py                         # Recipe, RecipeIngredient & traditional measurement checks
 │   ├── aws/
@@ -124,7 +127,7 @@ andaaz-se/
 │   ├── services/
 │   │   ├── ai_errors.py                  # Typed AI auth, rate-limit, quota & fallback errors
 │   │   ├── intent_service.py             # RECIPE / NOT_RECIPE / UNCERTAIN classifier service
-│   │   ├── library_service.py            # S3 recipe retrieval, filtering & memory loader
+│   │   ├── library_service.py            # S3 recipe retrieval, filtering, memory loader & safe deletion
 │   │   ├── recipe_card_service.py        # In-memory ReportLab A4 PDF recipe card generator
 │   │   ├── recipe_service.py             # Provider-independent recipe extraction & payload builder
 │   │   ├── strands_recipe_orchestrator.py # Strands Agents @tool workflow + custom Model adapter
@@ -132,12 +135,12 @@ andaaz-se/
 │   └── ui/
 │       ├── assets/winter_kitchen_hero.jpg # Bundled homepage hero illustration
 │       ├── cook_view.py                  # First-Time Cook Mode UI & phrase highlighting
-│       ├── editor_view.py                # Recipe editor, photo manager & orphan rollback
+│       ├── editor_view.py                # Recipe editor, family secrets, photo manager & rollback
 │       ├── home_view.py                  # Editorial homepage hero view
-│       ├── library_view.py               # Recipe library grid, detail view & PDF export
+│       ├── library_view.py               # Recipe library grid, detail view, PDF export & safe delete
 │       ├── theme.py                      # Editorial winter palette, typography & CSS snowfall
 │       └── upload_view.py                # File upload, mic recording & transcript editor
-└── tests/                                # Offline mocked unit & Streamlit AppTest suite
+└── tests/                                # 22 test modules (203 offline mocked unit & AppTest tests)
 ```
 
 ---
@@ -211,9 +214,22 @@ Open `http://127.0.0.1:8501` (or `http://localhost:8501`) in your browser.
 
 ---
 
+## Running with Docker (Local Build Prep)
+
+A production-ready [`Dockerfile`](Dockerfile) (Python `3.11-slim`, non-root user, Linux Devanagari/Unicode fonts for PDF export, and port `8501`) and [`.dockerignore`](.dockerignore) are included for container testing and future Amazon ECS Fargate deployment:
+
+```powershell
+docker build -t andaaz-se:local .
+docker run -p 8501:8501 --env-file .env andaaz-se:local
+```
+
+> **Note:** On Amazon ECS Fargate, [`create_boto3_session()`](src/config.py) automatically uses the attached ECS IAM Task Role without static keys. When testing locally inside Docker, your Windows `aws login` session is not inside the container unless explicitly configured—use the Python virtual environment setup above for full local S3 testing.
+
+---
+
 ## Running Tests
 
-All automated tests run **offline using mocks** (no AWS charges, no live Gemini API calls, and no model downloads):
+All **203 automated tests** (across **22 test modules**) run **offline using mocks** (no AWS charges, no live Gemini API calls, and no model downloads):
 
 ```powershell
 pytest -v
