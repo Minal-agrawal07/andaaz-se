@@ -271,7 +271,7 @@ andaaz-se/
 
 ### Prerequisites
 
-- Python 3.10.11 or compatible Python 3.10+ installation.
+- Python 3.10 or later (Python 3.10.11 used during development).
 - AWS CLI v2.
 - A private Amazon S3 bucket in `ap-south-1`.
 - AWS IAM Identity Center access with the required S3 permissions.
